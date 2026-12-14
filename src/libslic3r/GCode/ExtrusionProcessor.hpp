@@ -28,6 +28,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -47,8 +48,14 @@ struct NoKnownDistances
     template<typename P> const double *operator()(const P &) const { return nullptr; }
 };
 
+// A SUPPORT_POSITION functor that measures a point's support where it is printed.
+struct SupportAtPosition
+{
+    template<typename V> const V &operator()(const V &position) const { return position; }
+};
+
 template<bool SCALED_INPUT, bool ADD_INTERSECTIONS, bool PREV_LAYER_BOUNDARY_OFFSET, bool SIGNED_DISTANCE, bool CURVATURE = true,
-         typename POINTS, typename L, typename KNOWN_DISTANCES = NoKnownDistances>
+         typename POINTS, typename L, typename KNOWN_DISTANCES = NoKnownDistances, typename SUPPORT_POSITION = SupportAtPosition>
 std::vector<ExtendedPoint<L::Dim>> estimate_points_properties(const POINTS&                           input_points,
                                                               const AABBTreeLines::LinesDistancer<L>& unscaled_prev_layer,
                                                               float                                   flow_width,
@@ -61,7 +68,10 @@ std::vector<ExtendedPoint<L::Dim>> estimate_points_properties(const POINTS&     
                                                               // fan switches on; negative when the fan does not depend on overlap.
                                                               float                                   fan_overlap_threshold = -1.0f,
                                                               // Returns an input point's signed distance if already known, else nullptr.
-                                                              const KNOWN_DISTANCES&                  known_distance = KNOWN_DISTANCES{})
+                                                              const KNOWN_DISTANCES&                  known_distance = KNOWN_DISTANCES{},
+                                                              // Maps a printed position to the position measured against the
+                                                              // previous layer.
+                                                              const SUPPORT_POSITION&                 support_position = SUPPORT_POSITION{})
 {
     bool   looped     = input_points.front() == input_points.back();
     std::function<size_t(size_t,size_t)> get_prev_index = [](size_t idx, size_t count) {
@@ -107,12 +117,15 @@ std::vector<ExtendedPoint<L::Dim>> estimate_points_properties(const POINTS&     
     auto  maybe_unscale   = [](const P& p) -> Vec { return SCALED_INPUT ? unscaled(p) : p.template cast<double>(); };
 
     using Distance = typename AABBTreeLines::LinesDistancer<L>::Floating;
-    auto input_distance = [&unscaled_prev_layer, &known_distance](const P &input, const Vec &position) -> Distance {
+    auto prev_layer_distance = [&unscaled_prev_layer, &support_position](const Vec &position) -> Distance {
+        auto [distance, nearest_line, x] = unscaled_prev_layer.template distance_from_lines_extra<SIGNED_DISTANCE>(
+            support_position(position).template cast<AABBScalar>());
+        return distance;
+    };
+    auto input_distance = [&prev_layer_distance, &known_distance](const P &input, const Vec &position) -> Distance {
         if (const double *known = known_distance(input))
             return Distance(*known);
-        auto [distance, nearest_line, x] = unscaled_prev_layer.template distance_from_lines_extra<SIGNED_DISTANCE>(
-            position.template cast<AABBScalar>());
-        return distance;
+        return prev_layer_distance(position);
     };
 
     std::vector<ExtendedPoint<L::Dim>> points;
@@ -209,9 +222,7 @@ std::vector<ExtendedPoint<L::Dim>> estimate_points_properties(const POINTS&     
                     continue;
 
                 const double t = 0.5 * (subspan.t0 + subspan.t1);
-                auto [distance, nearest_line, x] = unscaled_prev_layer.template distance_from_lines_extra<SIGNED_DISTANCE>(
-                    (curr.position + t * step).template cast<AABBScalar>());
-                const float sampled = float(distance + boundary_offset);
+                const float sampled = float(prev_layer_distance(curr.position + t * step) + boundary_offset);
 
                 interior.emplace_back(t, sampled);
                 pending.push_back({subspan.t0, t, subspan.depth - 1});
@@ -303,11 +314,9 @@ std::vector<ExtendedPoint<L::Dim>> estimate_points_properties(const POINTS&     
                         const double t = k == 0 ? t0 : t1;
                         if (k == 0 ? t >= 1.0 : t <= 0.0)
                             continue;
-                        const Vec p                  = curr.position + t * (next.position - curr.position);
-                        auto [p_dist, p_near_l, p_x] = unscaled_prev_layer.template distance_from_lines_extra<SIGNED_DISTANCE>(
-                            p.template cast<AABBScalar>());
+                        const Vec p     = curr.position + t * (next.position - curr.position);
                         cut[k].position = p;
-                        cut[k].distance = float(p_dist + boundary_offset);
+                        cut[k].distance = float(prev_layer_distance(p) + boundary_offset);
                         keep[k] = (p - curr.position).norm() > min_spacing && (next.position - p).norm() > min_spacing;
                     }
                     if (distance_to_speed) {
@@ -349,11 +358,9 @@ std::vector<ExtendedPoint<L::Dim>> estimate_points_properties(const POINTS&     
                 size_t new_point_count = 1.0 / t;
                 for (size_t j = 1; j < new_point_count + 1; j++) {
                     Vec pos    = curr.position * (1.0 - j * t) + next.position * (j * t);
-                    auto [p_dist, p_near_l,
-                          p_x] = unscaled_prev_layer.template distance_from_lines_extra<SIGNED_DISTANCE>(pos.template cast<AABBScalar>());
                     ExtendedPoint<L::Dim> new_p{};
                     new_p.position = pos;
-                    new_p.distance = float(p_dist + boundary_offset);
+                    new_p.distance = float(prev_layer_distance(pos) + boundary_offset);
                     
                     // ORCA: Filter out points that are introduced if their distance from the previous or next point is not meaningful
                     if ((pos - curr.position).norm() > min_spacing && (next.position - pos).norm() > min_spacing) {
@@ -497,6 +504,8 @@ class ExtrusionQualityEstimator
     std::unordered_map<const PrintObject*, const Layer*>                      prev_layer_sources;
     std::vector<PrecomputedOverhangLayer>                                     precomputed_layers;
     const PrintObject                                                        *current_object;
+    // The centerline before fuzzy skin of the loop being extruded, if fuzzy skin moved its points.
+    std::optional<AABBTreeLines::LinesDistancer<Linef>>                       untextured_centerline;
 
     const PrecomputedOverhangLayer *precomputed_for(const PrintObject *object) const
     {
@@ -513,6 +522,17 @@ class ExtrusionQualityEstimator
 
 public:
     void set_current_object(const PrintObject *object) { current_object = object; }
+
+    // ORCA: Fuzzy skin pushes a wall's points in and out over the edge of the layer below at random. That is texture,
+    // not overhang, so until reset to null, each estimated point is measured at its nearest point on this centerline
+    // of the loop before fuzzy skin.
+    void set_untextured_loop(const Polygon *untextured)
+    {
+        if (untextured == nullptr)
+            untextured_centerline.reset();
+        else
+            untextured_centerline.emplace(to_unscaled_linesf({ExPolygon(*untextured)}));
+    }
 
     // Takes the data computed ahead for the layer about to be generated, replacing the previous layer's.
     void set_precomputed_layers(std::vector<PrecomputedOverhangLayer> &&layers) { precomputed_layers = std::move(layers); }
@@ -619,10 +639,11 @@ public:
             return std::min(calculate_speed(distance), original_speed);
         };
 
-        // Precomputed distances hold only if they were measured against the layer prev_layer_boundaries is built from.
+        // Precomputed distances hold only if they were measured against the layer prev_layer_boundaries is built from,
+        // and at the points themselves rather than on an untextured loop.
         const std::unordered_map<Point3, double, Point3Hash> *known = nullptr;
         if (const PrecomputedOverhangLayer *precomputed = precomputed_for(current_object);
-            precomputed != nullptr && precomputed->layer->lower_layer == prev_layer_sources[current_object])
+            precomputed != nullptr && precomputed->layer->lower_layer == prev_layer_sources[current_object] && !untextured_centerline)
             known = &precomputed->distances;
         const Boundaries  &prev_boundaries = or_empty(prev_layer_boundaries[current_object]);
         const CurledLines &prev_curled     = or_empty(prev_curled_extrusions[current_object]);
@@ -632,11 +653,18 @@ public:
             auto it = known->find(point);
             return it == known->end() ? nullptr : &it->second;
         };
+        using Position = decltype(ExtendedPoint<3>::position);
+        auto support_position = [this](const Position &position) -> Position {
+            if (!untextured_centerline)
+                return position;
+            auto [distance, nearest_line, nearest] = untextured_centerline->distance_from_lines_extra<false>(position.head<2>());
+            return {nearest.x(), nearest.y(), position.z()};
+        };
 
         std::vector<ExtendedPoint<3>> extended_points =
             estimate_points_properties<true, true, true, true, false>(path.polyline.points, prev_boundaries, path.width, -1,
                                                                smallest_distance_with_lower_speed, effective_speed, fan_overlap_threshold,
-                                                               known_distance);
+                                                               known_distance, support_position);
         const auto width_inv = 1.0f / path.width;
         std::vector<ProcessedPoint> processed_points;
         processed_points.reserve(extended_points.size());

@@ -8839,6 +8839,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
     m_outer_overhang_tag_pending = description == "perimeter" && !m_config.spiral_mode &&
                                    paths.front().role() == erOverhangPerimeter && is_outer_wall(loop_ref);
 
+    m_extrusion_quality_estimator.set_untextured_loop(loop.untextured.get());
     if (!enable_seam_slope) {
         for (const ExtrusionPath& path : paths) {
             gcode += this->_extrude(path, description, speed_for_path(path));
@@ -8898,6 +8899,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
             paths.insert(paths.end(), new_loop.ends.begin(), new_loop.ends.end());
         }
     }
+    m_extrusion_quality_estimator.set_untextured_loop(nullptr);
 
     if (description == "perimeter") {
         m_processor.result().print_statistics.total_seam_gap_distance += static_cast<float>(seam_gap_distance_mm);

@@ -120,6 +120,22 @@ TEST_CASE("Arc fitting remains active with overhang fan control", "[Cooling][Reg
     CHECK(has_arc_with_overhang_fan(uniform_overhang_gcode));
 }
 
+// The fan commands after the first ";TEST_LAYER_Z=" layer change, each with the layer change it follows.
+static std::vector<std::pair<std::string, std::string>> fan_commands(const std::string &gcode)
+{
+    std::vector<std::pair<std::string, std::string>> commands;
+    std::istringstream input(gcode);
+    std::string layer;
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.rfind(";TEST_LAYER_Z=", 0) == 0)
+            layer = line;
+        else if (!layer.empty() && (line.rfind("M106", 0) == 0 || line.rfind("M107", 0) == 0))
+            commands.emplace_back(layer, line);
+    }
+    return commands;
+}
+
 TEST_CASE("Overhang fan transitions do not depend on overhang speed", "[Cooling][Regression]")
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
@@ -145,19 +161,6 @@ TEST_CASE("Overhang fan transitions do not depend on overhang speed", "[Cooling]
     config.set_key_value("overhang_fan_threshold", new ConfigOptionEnumsGeneric{Overhang_threshold_2_4});
     config.set_key_value("layer_change_gcode", new ConfigOptionString{";TEST_LAYER_Z=[layer_z]"});
 
-    const auto fan_commands = [](const std::string &gcode) {
-        std::vector<std::pair<std::string, std::string>> commands;
-        std::istringstream input(gcode);
-        std::string layer;
-        std::string line;
-        while (std::getline(input, line)) {
-            if (line.rfind(";TEST_LAYER_Z=", 0) == 0)
-                layer = line;
-            else if (!layer.empty() && (line.rfind("M106", 0) == 0 || line.rfind("M107", 0) == 0))
-                commands.emplace_back(layer, line);
-        }
-        return commands;
-    };
     const auto feedrates = [](const std::string &gcode) {
         std::vector<std::string> values;
         std::istringstream input(gcode);
@@ -183,6 +186,54 @@ TEST_CASE("Overhang fan transitions do not depend on overhang speed", "[Cooling]
                         [](const auto &command) { return command.second.find("S255") != std::string::npos; }));
     REQUIRE(with_speed_feedrates != without_speed_feedrates);
     CHECK(with_speed_fan == without_speed_fan);
+}
+
+// Fuzzy skin moves an outer wall's points in and out over the edge of the layer below at random. That is texture, so
+// on a vertical wall it must not switch the overhang fan, while a real overhang under fuzzy skin still does.
+TEST_CASE("Fuzzy skin does not switch the overhang fan on a vertical wall", "[Cooling][Regression]")
+{
+    const std::string wall_generator = GENERATE("classic", "arachne");
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "enable_arc_fitting",          "disabled" },
+        { "enable_overhang_bridge_fan",  true },
+        { "fuzzy_skin",                  "none" },
+        { "fuzzy_skin_thickness",        0.3 },
+        { "initial_layer_print_height",  0.2 },
+        { "layer_height",                0.2 },
+        { "slow_down_for_layer_cooling", false },
+        { "wall_generator",              wall_generator },
+    });
+    config.set_key_value("fan_max_speed", new ConfigOptionFloats{20.0});
+    config.set_key_value("fan_min_speed", new ConfigOptionFloats{20.0});
+    config.set_key_value("overhang_fan_speed", new ConfigOptionInts{100});
+    config.set_key_value("overhang_fan_threshold", new ConfigOptionEnumsGeneric{Overhang_threshold_1_4});
+    config.set_key_value("layer_change_gcode", new ConfigOptionString{";TEST_LAYER_Z=[layer_z]"});
+
+    // Whether an outer wall extrudes with the overhang fan (100%, S255) on.
+    const auto cools_outer_wall = [](const std::string &gcode) {
+        std::istringstream input(gcode);
+        std::string line;
+        bool overhang_fan = false;
+        bool outer_wall   = false;
+        while (std::getline(input, line)) {
+            if (line.rfind("M106", 0) == 0 || line.rfind("M107", 0) == 0)
+                overhang_fan = line.rfind("M106 S255", 0) == 0;
+            else if (line.rfind(";TYPE:", 0) == 0)
+                outer_wall = line == ";TYPE:Outer wall";
+            else if (overhang_fan && outer_wall && line.rfind("G1 ", 0) == 0 && line.find(" E") != std::string::npos)
+                return true;
+        }
+        return false;
+    };
+
+    const std::string smooth_cylinder = slice({ make_cylinder(10.0, 10.0) }, config);
+    config.set_deserialize_strict({ { "fuzzy_skin", "external" } });
+    const std::string fuzzy_cylinder = slice({ make_cylinder(10.0, 10.0) }, config);
+    REQUIRE(fuzzy_cylinder != smooth_cylinder);
+    CHECK(fan_commands(fuzzy_cylinder) == fan_commands(smooth_cylinder));
+
+    CHECK(cools_outer_wall(slice({ make_sphere(10.0, PI / 36.0) }, config)));
 }
 
 // Speeds of the extruding moves, in mm/s, in print order.

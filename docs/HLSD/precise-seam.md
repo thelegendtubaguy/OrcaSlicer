@@ -264,7 +264,9 @@ Precise Seam volumes, because adding a volume does not regenerate perimeters
 (see [Print invalidation](#print-invalidation)). Copying, moving, reversing or
 turning the start of the loop keeps it, and so do the simplification and arc
 fitting of its paths after the generator, which leave the same textured loop;
-giving the loop other geometry must reset it.
+giving the loop other geometry must reset it. Overhang detection in the G-code
+writer reads the field too. It measures each point of such a loop where the
+centerline passes nearest, so the texture does not read as overhang.
 
 For such a loop the preparation has two polygons: the smooth centerline, from
 which the surface is reconstructed and on which the shift is measured, clipping,
